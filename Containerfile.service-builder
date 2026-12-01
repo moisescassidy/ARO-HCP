@@ -1,0 +1,29 @@
+ARG PLATFORM
+
+# Prototype: one builder stage that compiles every in-repo Go service binary in a
+# single pass, so the shared dependency graph (internal/, arohcp-cosmos-client/,
+# client-go, azure-sdk-for-go, ...) is compiled once instead of once per service.
+#
+# Replaces the builder half of the ten per-service Dockerfiles, each of which
+# today does its own `COPY . .` of the whole workspace and its own cold compile.
+# See design-proposals/performance/aro-hcp-container-technology-performance-2026-12-01.md
+FROM --platform=${PLATFORM} mcr.microsoft.com/oss/go/microsoft/golang:1.26-azurelinux3.0 AS builder
+ENV GOTOOLCHAIN=local GOWORK=/app/go.work GOFLAGS=-mod=vendor GOPROXY=off
+WORKDIR /app
+COPY . .
+ARG ARO_HCP_REVISION
+# Same FIPS posture as the per-service Dockerfiles.
+ENV CGO_ENABLED=1 GOFIPS140=latest
+RUN --mount=type=cache,target=/go/cache \
+    GOCACHE=/go/cache \
+    mkdir -p /out && \
+    LDFLAGS="-X github.com/Azure/ARO-HCP/internal/version.CommitSHA=${ARO_HCP_REVISION}" && \
+    go build -ldflags "$LDFLAGS" -o /out/aro-hcp-frontend  ./frontend     && \
+    go build -ldflags "$LDFLAGS" -o /out/aro-hcp-backend   ./backend      && \
+    go build -ldflags "$LDFLAGS" -o /out/kube-applier      ./kube-applier && \
+    go build -ldflags "$LDFLAGS" -o /out/fleet             ./fleet
+
+# The builder image is consumed by the per-service final stages via
+# `COPY --from=aro-hcp-service-builder /out/<binary> .`
+FROM --platform=${PLATFORM} mcr.microsoft.com/oss/go/microsoft/golang:1.26-azurelinux3.0
+COPY --from=builder /out /out
