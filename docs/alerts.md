@@ -76,6 +76,32 @@ selectors in the [rule file](../backend/alerts/backend-prometheusRule.yaml) and 
 
 ## Writing an alert rule
 
+### First, check an existing alert doesn't already cover it
+
+Before adding a rule, grep the existing `alerts/` files for the metric family you are about
+to alert on, and work out what each neighbouring alert does under the exact failure you have
+in mind. Reviewers ask "why isn't the existing alert enough?", and the answer has to come
+from the rules and the metric, not from intuition.
+
+**Read the metric at the site that writes it.** Metric semantics are not inferable from the
+name, and the difference changes which alerts already fire:
+
+- A counter incremented **per event** stops advancing once the events stop, so
+  `increase(...[5m]) > 0` decays and a long `for:` never completes.
+- A counter incremented by a **periodic collector from current state** keeps advancing for as
+  long as the bad state persists, so the same expression stays true and a `for: 15m` *does*
+  complete — meaning an existing alert may already catch the condition, just later than you
+  want.
+
+If an existing alert does cover the condition but too slowly or too coarsely, tuning its
+`for:`, threshold or labels is usually a smaller and better-reviewed change than a new alert.
+When you do add one, say in the PR description what it catches that the neighbouring alerts
+do not, and how much earlier.
+
+Keep the runbook honest about this too: if it tells an operator to read a log field or metric
+label, confirm the code still emits it. Runbooks drift silently when diagnostics are later
+redacted or renamed.
+
 ### New metrics: use a separate PR
 
 If your alert relies on a metric that *does not yet exist in production*, land
@@ -227,17 +253,22 @@ tests:
 
 ### 3. Register the rule file
 
-Add your rule file to the appropriate configuration in `observability/`:
+Add your rule file to the appropriate configuration in `observability/`.
 
-| Config file | Purpose | When to use |
-|---|---|---|
-| `observability/alerts-sl-services.yaml` | Service and platform alerts (SL queue) | Most alerts go here |
-| `observability/alerts-sre-hcps.yaml` | HCP namespace alerts (SRE queue) | Alerts specific to hosted control planes |
-| `observability/alerts-rp-services.yaml` | Resource provider alerts (RP queue) | RP-specific alerts |
-| `observability/alerts-rp-hcps.yaml` | HCP namespace alerts (RP queue) | RP-specific alerts using HCP metrics |
-| `observability/alerts-msft-services.yaml` | MSFT-filtered alerts (MSFT queue) | Subset of alerts for MSFT environments (uses `includedAlertsByGroup`) |
-| `observability/alerts-dev-services.yaml` | Service alerts (DEV queue) | Alerts routed to the shared DEV queue |
-| `observability/alerts-dev-hcps.yaml` | HCP namespace alerts (DEV queue) | HCP alerts routed to the shared DEV queue |
+Each config picks **two independent things**: the queue (who gets paged) and, via its
+`-services` / `-hcps` suffix, **which Azure Monitor Workspace evaluates the rule**. Getting
+the queue wrong pages the wrong team; getting the workspace wrong produces an alert that
+silently never fires.
+
+| Config file | Workspace | Queue | When to use |
+|---|---|---|---|
+| `observability/alerts-sl-services.yaml` | Services | SL | Most alerts go here |
+| `observability/alerts-sre-hcps.yaml` | HCP | SRE | Alerts specific to hosted control planes |
+| `observability/alerts-rp-services.yaml` | Services | RP | RP-specific alerts |
+| `observability/alerts-rp-hcps.yaml` | HCP | RP | RP-specific alerts using HCP metrics |
+| `observability/alerts-msft-services.yaml` | Services | MSFT | Subset of alerts for MSFT environments (uses `includedAlertsByGroup`) |
+| `observability/alerts-dev-services.yaml` | Services | DEV | Alerts routed to the shared DEV queue |
+| `observability/alerts-dev-hcps.yaml` | HCP | DEV | HCP alerts routed to the shared DEV queue |
 
 Edit the relevant YAML file and add your rule file path to `rulesFolders`:
 
@@ -249,6 +280,50 @@ prometheusRules:
 ```
 
 If your alert should also appear in the MSFT environment, add it to `observability/alerts-msft-services.yaml` under `includedAlertsByGroup`.
+
+#### Pick the workspace your metric actually reaches
+
+The two workspaces are fed by the same self-managed Prometheus but split by namespace (see
+[Dual Workspace Architecture](monitoring.md#dual-workspace-architecture)). The remote-write
+filters in `observability/prometheus/deploy/templates/prometheus.yaml` are mutually exclusive:
+
+| Workspace | Receives | Fed by configs |
+|---|---|---|
+| HCP | **only** series whose `namespace` or `hostedcontrolplane` matches `ocm-<environment>-*` | `*-hcps.yaml` |
+| Services | everything **except** those `ocm-*` series | `*-services.yaml` |
+
+So the rule is: **if your metric's `namespace` label is not `ocm-*`, your alert belongs in a
+`-services` config** — even when the component it watches runs on a management cluster. A
+management-cluster agent in its own namespace (`kube-applier`, `maestro`, …) emits
+`namespace=<its own>`, so its series are dropped on the way to the HCP workspace and an alert
+registered in a `-hcps` config has no input and can never fire. The failure is silent: the
+rule generates, deploys and lints cleanly, and promtool tests pass because they feed the
+series in directly.
+
+Before registering, check which namespace the metric actually carries — in Grafana, or from
+the `ServiceMonitor`/`PodMonitor` that scrapes it — rather than inferring it from where the
+component runs.
+
+#### One owner per rule group
+
+`dev-infrastructure/templates/monitoring.bicep` deploys **every** generated bundle into the
+same resource group, and a rule group's `name` becomes its ARM resource name. The workspace
+lives in `properties.scopes`, which is *not* part of the resource ID, so two bundles declaring
+the same group name resolve to one ARM resource and overwrite each other's scope and action
+groups, non-deterministically.
+
+A rule group name must therefore be unique across all generated bundles. In practice this
+means **do not register the same rule file in two configs** — registering it in both a
+`-services` and a `-hcps` config, or in both an `-rp` and a `-dev` config, collides. If one
+signal genuinely needs two queues, the groups need distinct names, and the generator's only
+lever is the bundle-wide `groupNamePrefix` (which renames every group in that bundle). Verify
+after generating:
+
+```bash
+for f in dev-infrastructure/modules/metrics/rules/generated*PrometheusAlertingRules.bicep; do
+  grep -oP "^\s*name: '\K[^']+" "$f"
+done | sort | uniq -d   # any output is a collision
+```
 
 ### 4. Verify Alerts
 
