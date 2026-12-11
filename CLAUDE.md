@@ -280,6 +280,15 @@ ClusterServiceID *InternalID `json:"clusterServiceID,omitempty"`
 ```
 When adding or modifying a field, update this comment. When adding or modifying a controller or frontend endpoint that writes a field, update the comment on the field it writes.
 
+## Alerting Rules
+
+Alerts are authored as `PrometheusRule` YAML under `<service>/alerts/` (platform-wide ones in `observability/alerts/`), registered in an `observability/alerts-*.yaml` config, and rendered to Bicep by `tooling/prometheus-rules`. Run `make -C observability/ alerts` after any change and commit the regenerated `dev-infrastructure/modules/metrics/rules/generated*.bicep`. See [docs/alerts.md](docs/alerts.md) for the full guide — two invariants there are easy to violate silently:
+
+- **The config's `-services` / `-hcps` suffix selects which Azure Monitor Workspace evaluates the rule**, not just which queue is paged. The workspaces are fed by mutually exclusive remote-write filters: HCP receives *only* series whose `namespace`/`hostedcontrolplane` matches `ocm-<environment>-*`, Services receives everything else. So a metric whose `namespace` label is not `ocm-*` must be registered in a `-services` config **even when the component runs on a management cluster** — otherwise the alert has no input and can never fire. This fails silently: generation, deployment, linting and promtool tests all pass.
+- **A rule group's name must be unique across every generated bundle.** `dev-infrastructure/templates/monitoring.bicep` deploys them all into one resource group and the group name becomes the ARM resource name, while the workspace lives in `properties.scopes` and is *not* part of the resource ID. Two bundles declaring the same group name collide on one ARM resource and overwrite each other's scope and action groups. Registering the same rule file in two configs is the usual cause.
+
+Before adding an alert, check whether an existing one already covers the condition, and read the metric at the site that writes it — a counter advanced by a periodic collector from current state behaves very differently under `increase()` than one incremented per event.
+
 ## Subdirectory Guidance
 
 Several subdirectories have their own AI guidance files with domain-specific detail:
@@ -296,3 +305,4 @@ Key documentation files:
 - [Service Components](docs/service-components.md)
 - [Environment Details](docs/environments.md)
 - [Deployment Concepts](docs/service-deployment-concept.md)
+- [Writing Alerts](docs/alerts.md) and [Monitoring](docs/monitoring.md)
