@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -37,6 +38,14 @@ const maxTerminalFailureResubmissions = 2
 // terminalFailureResubmitDelay is the pause before a retry. The episodes
 // last seconds, so 30s outlives them; tests override it.
 var terminalFailureResubmitDelay = 30 * time.Second
+
+// resubmitAllTerminalFailures is a never-merge scratch-branch hook for the
+// live ARM proof of ARO-31078 (aro-31078-proof/): a genuine Azure
+// InternalServerError cannot be forced on demand, so when set, any terminal
+// failure is resubmitted regardless of its classification. The classifier
+// itself stays fully covered by the unit tests against the real captured
+// payloads from the ARO-31078 runs.
+var resubmitAllTerminalFailures = os.Getenv("ARO_E2E_RESUBMIT_ALL_TERMINAL_FAILURES") != ""
 
 // listDeploymentOperationsTimeout caps each operations listing.
 const listDeploymentOperationsTimeout = 5 * time.Minute
@@ -100,7 +109,7 @@ func submitDeploymentWithRetry[T any](
 		summary := failedOperationsSummary(failedOperations)
 		waitErr = fmt.Errorf("%w; failed operations: %s", waitErr, summary)
 
-		if !resubmitOnAzureInternalError || !allAzureInternalErrorOperations(failedOperations) {
+		if !resubmitOnAzureInternalError || (!allAzureInternalErrorOperations(failedOperations) && !resubmitAllTerminalFailures) {
 			return zero, waitErr
 		}
 		if resubmission >= maxTerminalFailureResubmissions {
