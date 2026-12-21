@@ -27,8 +27,13 @@ spec:
         summary: 'kube-applier on cluster {{ $labels.cluster }} lacks kube_applier_desires metric'
         title: 'kube-applier on cluster {{ $labels.cluster }} lacks kube_applier_desires metric'
     - alert: KubeApplierApplyFailing
+      # status/reason match case-insensitively: kube-applier exports the
+      # condition values capitalized (string(cond.Status), cond.Reason), but
+      # Azure managed-Prometheus ingestion lowercases label values and the
+      # rule engine matches case-sensitively, so literal "False"/"KubeAPIError"
+      # filters never match the ingested series (observed live, ARO-30527).
       expr: |
-        max by (cluster, namespace, operation, group, resource, reason) (increase(kube_applier_desire_operations_total{operation="apply", status="False", reason=~"KubeAPIError|PreCheckFailed"}[5m])) > 0
+        max by (cluster, namespace, operation, group, resource, reason) (increase(kube_applier_desire_operations_total{operation="apply", status=~"(?i)false", reason=~"(?i)kubeapierror|precheckfailed"}[5m])) > 0
       for: 15m
       labels:
         severity: warning
@@ -39,8 +44,10 @@ spec:
         title: 'kube-applier on cluster {{ $labels.cluster }} failed to apply {{ $labels.group }}/{{ $labels.resource }} due to {{ $labels.reason }}'
     - alert: KubeApplierReadFailing
       # ReadDesire operations are recorded as operation="resync".
+      # status/reason filters are case-insensitive for the same reason as
+      # KubeApplierApplyFailing above.
       expr: |
-        max by (cluster, namespace, operation, group, resource, reason) (increase(kube_applier_desire_operations_total{operation="resync", status="False", reason=~"KubeAPIError|PreCheckFailed"}[5m])) > 0
+        max by (cluster, namespace, operation, group, resource, reason) (increase(kube_applier_desire_operations_total{operation="resync", status=~"(?i)false", reason=~"(?i)kubeapierror|precheckfailed"}[5m])) > 0
       for: 15m
       labels:
         severity: warning
